@@ -4,21 +4,40 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Uploader from "@/components/Uploader";
 import TranscriptView from "@/components/TranscriptView";
 import EditsList from "@/components/EditsList";
+import RetakeGroups from "@/components/RetakeGroups";
+import TimingStatus from "@/components/TimingStatus";
 import ProgressBar from "@/components/ProgressBar";
 import ProjectHistory from "@/components/ProjectHistory";
 import {
   createProject,
+  getCapabilities,
   getProject,
+  realignTranscript,
   getTranscript,
   mediaUrl,
   requestExport,
   requestPreview,
+  redetectPauses,
   startTranscription,
   subtitlesUrl,
   updateEdits,
+  updateTranscript,
   uploadVideo,
 } from "@/lib/api";
-import { ACTIVE_STATUSES, Edit, Project, SUPPORTED_LANGUAGES, Transcript, Word } from "@/lib/types";
+import { releaseManualWord } from "@/lib/manualEdits";
+import { renameMatchingWords, renameTranscriptWord, syncEditLabels } from "@/lib/transcriptEdits";
+import {
+  ACTIVE_STATUSES,
+  AlignerChoice,
+  Capabilities,
+  Edit,
+  PAUSE_PRESETS,
+  PausePreset,
+  Project,
+  SUPPORTED_LANGUAGES,
+  Transcript,
+  Word,
+} from "@/lib/types";
 
 export default function Home() {
   const [project, setProject] = useState<Project | null>(null);
@@ -31,6 +50,9 @@ export default function Home() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [historyRefresh, setHistoryRefresh] = useState(0);
   const [language, setLanguage] = useState("");
+  const [pausePreset, setPausePreset] = useState<PausePreset>("standard");
+  const [aligner, setAligner] = useState<AlignerChoice>("auto");
+  const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const exportPanelRef = useRef<HTMLDivElement | null>(null);
 
@@ -55,6 +77,8 @@ export default function Home() {
           const { transcript: t, edits: e } = await getTranscript(projectId);
           setTranscript(t);
           setEdits(e);
+          // A failed re-align returns to "ready" (the old transcript is still valid) with an error.
+          if (p.error) setError(p.error);
         } else if (p.status === "completed") {
           stopPolling();
           setBusy(false);
@@ -73,6 +97,12 @@ export default function Home() {
 
   useEffect(() => stopPolling, [stopPolling]);
 
+  useEffect(() => {
+    getCapabilities()
+      .then(setCapabilities)
+      .catch(() => setCapabilities(null));
+  }, []);
+
   async function handleFile(file: File) {
     setError(null);
     setBusy(true);
@@ -83,13 +113,45 @@ export default function Home() {
       const created = await createProject(file.name);
       const uploaded = await uploadVideo(created.id, file);
       setProject(uploaded);
-      await startTranscription(uploaded.id, language || undefined);
+      await startTranscription(uploaded.id, { language: language || undefined, pausePreset, aligner });
       setProject((prev) => (prev ? { ...prev, status: "extracting_audio" } : prev));
       pollProject(uploaded.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleRealign() {
+    if (!project) return;
+    if (
+      !window.confirm(
+        "Re-time every word with MFA? Detected edits will be re-detected for the new timing " +
+          "(your manual cuts and renamed words are kept)."
+      )
+    )
+      return;
+    setError(null);
+    setPreviewUrl(null);
+    try {
+      await realignTranscript(project.id, pausePreset);
+      setProject((prev) => (prev ? { ...prev, status: "aligning" } : prev));
+      pollProject(project.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function changePausePreset(next: PausePreset) {
+    setPausePreset(next);
+    if (!project || !transcript) return;
+    try {
+      const { edits: e } = await redetectPauses(project.id, next);
+      setEdits(e);
+      setPreviewUrl(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -101,8 +163,35 @@ export default function Home() {
     });
   }
 
-  function togglePause(edit: Edit) {
-    toggleEdit(edit.id);
+  /** Keep one take of a retake group and cut the others; `keepId === null` keeps every take. */
+  function chooseTake(groupId: string, keepId: string | null) {
+    setEdits((prev) => {
+      const next = prev.map((e) =>
+        e.type === "retake" && e.group_id === groupId
+          ? { ...e, enabled: keepId !== null && e.id !== keepId }
+          : e
+      );
+      if (project) updateEdits(project.id, next).catch((err) => setError(String(err)));
+      return next;
+    });
+  }
+
+  function keepLastTakes() {
+    setEdits((prev) => {
+      const last = new Map<string, Edit>();
+      for (const e of prev) {
+        if (e.type !== "retake" || !e.group_id) continue;
+        const cur = last.get(e.group_id);
+        if (!cur || e.start > cur.start) last.set(e.group_id, e);
+      }
+      const next = prev.map((e) =>
+        e.type === "retake" && e.group_id
+          ? { ...e, enabled: last.get(e.group_id)?.id !== e.id }
+          : e
+      );
+      if (project) updateEdits(project.id, next).catch((err) => setError(String(err)));
+      return next;
+    });
   }
 
   function removeEdit(id: string) {
@@ -129,17 +218,29 @@ export default function Home() {
     });
   }
 
-  function toggleWord(word: Word) {
-    if (word.start == null || word.end == null) return;
+  function undoManualWord(word: Word) {
+    if (!transcript || word.start == null || word.end == null) return;
     setEdits((prev) => {
-      const next = prev.map((e) =>
-        Math.abs(e.start - (word.start as number)) < 0.01 && Math.abs(e.end - (word.end as number)) < 0.01
-          ? { ...e, enabled: !e.enabled }
-          : e
-      );
+      const next = releaseManualWord(prev, transcript, word);
       if (project) updateEdits(project.id, next).catch((err) => setError(String(err)));
       return next;
     });
+  }
+
+  function renameWord(word: Word, text: string, options?: { all?: boolean }) {
+    if (!transcript || word.start == null || word.end == null) return;
+    const nextTranscript = options?.all
+      ? renameMatchingWords(transcript, word.text, text)
+      : renameTranscriptWord(transcript, word, text);
+    const nextEdits = syncEditLabels(edits, nextTranscript);
+    const editsChanged = nextEdits.some((edit, i) => edit.text !== edits[i]?.text);
+    setTranscript(nextTranscript);
+    setEdits(nextEdits);
+    if (!project) return;
+    updateTranscript(project.id, nextTranscript).catch((err) => setError(String(err)));
+    if (editsChanged) {
+      updateEdits(project.id, nextEdits).catch((err) => setError(String(err)));
+    }
   }
 
   function setAll(enabled: boolean) {
@@ -232,21 +333,34 @@ export default function Home() {
           Fully local filler-word removal — nothing leaves your Mac.
         </p>
 
-        <label className="mb-3 flex items-center gap-2 text-sm text-zinc-600">
-          Language
-          <select
-            value={language}
-            onChange={(e) => setLanguage(e.target.value)}
+        <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-2">
+          <label className="flex items-center gap-2 text-sm text-zinc-600">
+            Language
+            <select
+              value={language}
+              onChange={(e) => setLanguage(e.target.value)}
+              disabled={busy || isProcessing}
+              className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm text-zinc-800 disabled:opacity-50"
+            >
+              {SUPPORTED_LANGUAGES.map((l) => (
+                <option key={l.code} value={l.code}>
+                  {l.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <PausePresetSelect
+            value={pausePreset}
+            onChange={changePausePreset}
             disabled={busy || isProcessing}
-            className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm text-zinc-800 disabled:opacity-50"
-          >
-            {SUPPORTED_LANGUAGES.map((l) => (
-              <option key={l.code} value={l.code}>
-                {l.label}
-              </option>
-            ))}
-          </select>
-        </label>
+          />
+          <AlignerSelect
+            value={aligner}
+            onChange={setAligner}
+            capabilities={capabilities}
+            disabled={busy || isProcessing}
+          />
+        </div>
 
         <Uploader onFileSelected={handleFile} disabled={busy || isProcessing} />
 
@@ -273,15 +387,26 @@ export default function Home() {
         {transcript && (
           <div className="mt-6 grid gap-6">
             <div>
-              <h2 className="mb-2 font-medium text-zinc-800">Transcript</h2>
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-medium text-zinc-800">Transcript</h2>
+                <TimingStatus
+                  transcript={transcript}
+                  capabilities={capabilities}
+                  disabled={busy || isProcessing}
+                  onRealign={handleRealign}
+                />
+              </div>
               <TranscriptView
                 transcript={transcript}
                 edits={edits}
-                onToggleWord={toggleWord}
-                onTogglePause={togglePause}
+                onToggleEdit={(edit) => toggleEdit(edit.id)}
                 onManualSelect={addManualEdit}
+                onReleaseManualWord={undoManualWord}
+                onRenameWord={renameWord}
               />
             </div>
+
+            <RetakeGroups edits={edits} onChooseTake={chooseTake} onKeepLastTakes={keepLastTakes} />
 
             <EditsList
               edits={edits}
@@ -376,5 +501,84 @@ export default function Home() {
         />
       </div>
     </div>
+  );
+}
+
+function PausePresetSelect({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: PausePreset;
+  onChange: (preset: PausePreset) => void;
+  disabled?: boolean;
+}) {
+  const current = PAUSE_PRESETS.find((p) => p.value === value);
+  return (
+    <label className="flex items-center gap-2 text-sm text-zinc-600" title={current?.hint}>
+      Pauses
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value as PausePreset)}
+        disabled={disabled}
+        className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm text-zinc-800 disabled:opacity-50"
+      >
+        {PAUSE_PRESETS.map((p) => (
+          <option key={p.value} value={p.value}>
+            {p.label}
+          </option>
+        ))}
+      </select>
+      <span className="text-xs text-zinc-400">{current?.hint}</span>
+    </label>
+  );
+}
+
+const ALIGNER_OPTIONS: { value: AlignerChoice; label: string }[] = [
+  { value: "auto", label: "Auto" },
+  { value: "mfa", label: "MFA (precise)" },
+  { value: "none", label: "Whisper only" },
+];
+
+function AlignerSelect({
+  value,
+  onChange,
+  capabilities,
+  disabled,
+}: {
+  value: AlignerChoice;
+  onChange: (choice: AlignerChoice) => void;
+  capabilities: Capabilities | null;
+  disabled?: boolean;
+}) {
+  const mfa = capabilities?.mfa;
+  const hint = !mfa
+    ? ""
+    : !mfa.available
+      ? mfa.reason ?? "MFA unavailable"
+      : value === "none"
+        ? "Keep the transcriber's own word timing"
+        : `MFA ${mfa.version ?? ""} — ${mfa.languages.join(", ")}`.trim();
+  return (
+    <label className="flex items-center gap-2 text-sm text-zinc-600" title={hint}>
+      Word timing
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value as AlignerChoice)}
+        disabled={disabled}
+        className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm text-zinc-800 disabled:opacity-50"
+      >
+        {ALIGNER_OPTIONS.map((o) => (
+          <option key={o.value} value={o.value} disabled={o.value === "mfa" && mfa?.available === false}>
+            {o.label}
+          </option>
+        ))}
+      </select>
+      {mfa && (
+        <span className={`text-xs ${mfa.available ? "text-emerald-600" : "text-zinc-400"}`}>
+          {mfa.available ? "MFA ready" : "MFA not installed"}
+        </span>
+      )}
+    </label>
   );
 }

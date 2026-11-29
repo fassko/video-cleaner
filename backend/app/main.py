@@ -24,6 +24,7 @@ app.add_middleware(
 )
 
 app.include_router(projects.router)
+app.include_router(projects.system_router)
 
 app.mount("/media/projects", StaticFiles(directory=settings.DATA_DIRECTORY), name="project-media")
 app.mount("/media/exports", StaticFiles(directory=settings.EXPORT_DIRECTORY), name="export-media")

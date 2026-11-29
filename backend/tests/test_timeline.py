@@ -80,3 +80,61 @@ def test_compute_keep_ranges_end_to_end():
 
 def test_total_removed_duration():
     assert total_removed_duration([(1.0, 2.0), (3.0, 3.5)]) == pytest.approx(1.5)
+
+
+def _transcript(words):
+    from app.models.schemas import Segment, Transcript, Word
+
+    ws = [Word(text=t, start=s, end=e) for t, s, e in words]
+    return Transcript(segments=[Segment(start=ws[0].start, end=ws[-1].end, text="", words=ws)])
+
+
+def test_kept_word_ranges_excludes_removed_words():
+    from app.services.timeline import kept_word_ranges
+
+    t = _transcript([("so", 0.0, 0.3), ("um", 0.32, 0.5), ("yes", 0.52, 0.8)])
+    edits = [make_edit(0.32, 0.5)]
+    assert kept_word_ranges(t, edits) == [(0.0, 0.3), (0.52, 0.8)]
+    # a disabled edit keeps the word
+    assert len(kept_word_ranges(t, [make_edit(0.32, 0.5, enabled=False)])) == 3
+
+
+def test_padding_never_eats_into_kept_neighbours():
+    from app.services.timeline import kept_word_ranges
+
+    t = _transcript([("so", 0.0, 0.3), ("um", 0.32, 0.5), ("yes", 0.52, 0.8)])
+    edits = [make_edit(0.32, 0.5)]
+    kept = kept_word_ranges(t, edits)
+    cuts = build_cut_ranges(edits, 10.0, 0.06, 0.06, 0.05, kept_words=kept,
+                            guard_before=0.03, guard_after=0.05)
+    # padding would give (0.26, 0.56); guard can't go past the edit itself,
+    # so the cut collapses to the edit's own bounds on both sides.
+    assert cuts == [(0.32, 0.5)]
+
+
+def test_padding_kept_where_there_is_room():
+    from app.services.timeline import kept_word_ranges
+
+    t = _transcript([("so", 0.0, 0.3), ("um", 0.6, 0.8), ("yes", 1.2, 1.5)])
+    edits = [make_edit(0.6, 0.8)]
+    cuts = build_cut_ranges(edits, 10.0, 0.06, 0.06, 0.05,
+                            kept_words=kept_word_ranges(t, edits),
+                            guard_before=0.03, guard_after=0.05)
+    assert cuts == [(pytest.approx(0.54), pytest.approx(0.86))]
+
+
+def test_guard_trims_padding_partially():
+    from app.services.timeline import kept_word_ranges
+
+    t = _transcript([("so", 0.0, 0.3), ("um", 0.38, 0.6), ("yes", 0.65, 0.9)])
+    edits = [make_edit(0.38, 0.6)]
+    cuts = build_cut_ranges(edits, 10.0, 0.06, 0.06, 0.05,
+                            kept_words=kept_word_ranges(t, edits),
+                            guard_before=0.03, guard_after=0.05)
+    # start: max(0.32, 0.30+0.05=0.35) ; end: min(0.66, 0.65-0.03=0.62)
+    assert cuts == [(pytest.approx(0.35), pytest.approx(0.62))]
+
+
+def test_pause_edits_are_not_padded():
+    pause = Edit(id="p", type="long_pause", text="(pause)", start=2.0, end=3.0)
+    assert build_cut_ranges([pause], 10.0, 0.06, 0.06, 0.05) == [(2.0, 3.0)]

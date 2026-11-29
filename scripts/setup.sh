@@ -43,3 +43,6 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   echo "Remember to install ffmpeg before running: brew install ffmpeg"
 fi
 echo "Start the app with: ./scripts/start.sh"
+echo ""
+echo "Optional: for more precise word timing (tighter cuts), install Montreal Forced"
+echo "Aligner with: ./scripts/setup_mfa.sh   (uses conda, ~2 GB)"

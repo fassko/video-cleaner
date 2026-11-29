@@ -1,4 +1,4 @@
-import { Edit, Project, Transcript } from "./types";
+import { AlignerChoice, Capabilities, Edit, PausePreset, Project, Transcript } from "./types";
 
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8000";
@@ -41,11 +41,45 @@ export async function uploadVideo(projectId: string, file: File): Promise<Projec
   return handle<Project>(res);
 }
 
-export async function startTranscription(projectId: string, language?: string): Promise<void> {
+export async function startTranscription(
+  projectId: string,
+  options: { language?: string; pausePreset?: PausePreset; aligner?: AlignerChoice } = {}
+): Promise<void> {
+  const body: Record<string, string> = {};
+  if (options.language) body.language = options.language;
+  if (options.pausePreset) body.pause_preset = options.pausePreset;
+  if (options.aligner) body.aligner = options.aligner;
   const res = await fetch(`${API_BASE}/api/projects/${projectId}/transcribe`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(language ? { language } : {}),
+    body: JSON.stringify(body),
+  });
+  await handle(res);
+}
+
+export async function redetectPauses(
+  projectId: string,
+  pausePreset: PausePreset
+): Promise<{ edits: Edit[] }> {
+  const res = await fetch(`${API_BASE}/api/projects/${projectId}/pauses`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pause_preset: pausePreset }),
+  });
+  return handle(res);
+}
+
+export async function getCapabilities(): Promise<Capabilities> {
+  const res = await fetch(`${API_BASE}/api/system/capabilities`);
+  return handle<Capabilities>(res);
+}
+
+/** Re-time the existing transcript with MFA; detected edits are rebuilt, manual cuts kept. */
+export async function realignTranscript(projectId: string, pausePreset?: PausePreset): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/projects/${projectId}/align`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(pausePreset ? { pause_preset: pausePreset } : {}),
   });
   await handle(res);
 }
@@ -67,6 +101,18 @@ export async function updateEdits(projectId: string, edits: Edit[]): Promise<{ e
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ edits }),
+  });
+  return handle(res);
+}
+
+export async function updateTranscript(
+  projectId: string,
+  transcript: Transcript
+): Promise<{ transcript: Transcript }> {
+  const res = await fetch(`${API_BASE}/api/projects/${projectId}/transcript`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ transcript }),
   });
   return handle(res);
 }
