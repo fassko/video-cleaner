@@ -30,19 +30,28 @@ class Transcript(BaseModel):
     language: Optional[str] = None
     duration: Optional[float] = None
     segments: List[Segment] = Field(default_factory=list)
+    # Where word timestamps came from: "mfa" | "wav2vec2" (WhisperX) | "whisper" (decoder).
+    alignment: Optional[str] = None
+    # Human-readable note when the requested aligner wasn't used (e.g. MFA failed).
+    alignment_note: Optional[str] = None
 
 
 class Edit(BaseModel):
     id: str
-    type: str = "filler"  # "filler" | "repeated_word" | "false_start" | "long_pause" | "manual"
+    type: str = "filler"  # "filler" | "repeated_word" | "false_start" | "retake" | "long_pause" | "manual"
     text: str
     start: float
     end: float
     enabled: bool = True
+    group_id: Optional[str] = None  # links the takes of one retake group
 
 
 class EditsUpdateRequest(BaseModel):
     edits: List[Edit]
+
+
+class TranscriptUpdateRequest(BaseModel):
+    transcript: Transcript
 
 
 class ProjectOut(BaseModel):

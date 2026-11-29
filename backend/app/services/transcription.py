@@ -83,11 +83,16 @@ class WhisperXBackend:
             )
         except Exception as exc:
             logger.warning("Forced alignment failed, falling back to segment-level timestamps: %s", exc)
-            aligned = result
+            transcript = _normalize_raw_result(result, detected_language)
+            transcript.alignment = "whisper"
+            transcript.alignment_note = f"wav2vec2 alignment failed: {exc}"
+            return transcript
         finally:
             gc.collect()
 
-        return _normalize_raw_result(aligned, detected_language)
+        transcript = _normalize_raw_result(aligned, detected_language)
+        transcript.alignment = "wav2vec2"
+        return transcript
 
 
 class MLXWhisperBackend:
@@ -130,7 +135,9 @@ class MLXWhisperBackend:
             raise TranscriptionError(f"MLX Whisper transcription failed: {exc}") from exc
 
         detected_language = result.get("language", self.language or "en")
-        return _normalize_raw_result(result, detected_language)
+        transcript = _normalize_raw_result(result, detected_language)
+        transcript.alignment = "whisper"
+        return transcript
 
 
 def _normalize_raw_result(raw_result: dict, language: str) -> Transcript:

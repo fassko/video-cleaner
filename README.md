@@ -19,9 +19,22 @@ here once you've run the app)_
 2. The backend extracts audio with FFmpeg.
 3. WhisperX (or MLX Whisper on Apple Silicon) transcribes the audio locally and
    produces word-level timestamps.
+   Optionally, [Montreal Forced Aligner](https://montreal-forced-aligner.readthedocs.io/)
+   then re-times every word against the audio (~10–20 ms precision) — see
+   "Precise word timing" below.
 4. Several detectors run over the transcript: filler words (`um`, `uh`, `erm`, …),
    immediate repeated words ("we we should"), conservative false-start phrase
-   restarts, and long pauses (dead air trimmed down to a natural gap).
+   restarts (including near-repeats like "I want to — I wanted to"), whole-line
+   retakes (a sentence said again within a minute — pick which take to keep in
+   the Retakes panel; the last take is suggested, nothing is cut until you choose), and long
+   pauses (dead air trimmed down to a natural gap). Pauses come from the audio
+   itself: silence is measured against each recording's own noise floor (+6 dB),
+   so breaths and laughs in a gap are kept and silence Whisper folded into a
+   stretched word is still found. If speech isn't clearly louder than the
+   background, it falls back to the gaps between transcribed words. The **Pauses** preset
+   (Standard / Aggressive / Balanced / Sentimental / Documentary) controls how
+   tightly dead air is trimmed and can be changed after transcription without
+   touching your other edits. Cut padding never eats into a word you're keeping.
 5. The transcript is shown with every detected edit highlighted; click a word to
    toggle it, or click-and-drag across any span of words to mark an arbitrary
    manual cut — useful for anything the detectors miss.
@@ -31,10 +44,40 @@ here once you've run the app)_
 7. Download the transcript as `.srt`/`.vtt` subtitles at any point.
 8. The original video file is never modified — a new file is written to `data/exports/`.
 
+## Precise word timing (optional)
+
+Whisper's word timestamps are often tens of milliseconds off, which is enough to
+clip the start of a word or leave a breath behind after a cut. Montreal Forced
+Aligner (MFA) re-times every word against the audio with an acoustic model.
+
+```bash
+make setup-mfa        # or ./scripts/setup_mfa.sh — installs Miniforge + a conda env "mfa"
+```
+
+MFA is conda-only, so it lives in its own env, not the backend venv. The backend
+finds it automatically, and the UI shows **MFA ready** next to **Word timing**:
+
+- **Auto** (default): use MFA when installed and the language has a model (English).
+- **MFA (precise)**: always try MFA, and say why in the UI if it couldn't run.
+- **Whisper only**: skip it.
+
+Existing projects show which timing they use (a badge above the transcript). If
+MFA is available you can click **Re-align with MFA**. Your word renames and
+manual cuts are kept, and detected edits are re-detected for the new timing.
+
+How it's used: each Whisper segment is aligned as its own short utterance, so
+errors can't drift across a long recording. Words missing from the dictionary
+(product names, acronyms, numerals) get pronunciations from MFA's G2P model.
+Any word MFA moves by more than 1 s keeps its Whisper time, and if MFA fails the
+original timing is kept. Settings: `ALIGNER`, `MFA_COMMAND`, `MFA_MODELS`,
+`MFA_MAX_SHIFT` in `backend/app/config.py`.
+
 ## Architecture
 
 ```
 Transcription (WhisperX or MLX Whisper)
+      ↓
+Optional word re-timing (Montreal Forced Aligner, per segment)
       ↓
 Normalized transcript (Transcript / Segment / Word — backend-agnostic)
       ↓
@@ -66,6 +109,9 @@ video-cleaner/
         transcription.py       WhisperX + MLX Whisper backends behind a swappable interface
         filler_detection.py     Dictionary-based filler word detection
         extra_detectors.py      Repeated-word, false-start, long-pause detectors
+        retake_detection.py     Whole-line retake grouping (sentence split + fuzzy match)
+        audio_analysis.py       Noise-floor-calibrated silence detection (numpy)
+        alignment.py            Optional Montreal Forced Aligner word re-timing
         subtitles.py            SRT/VTT generation from the normalized transcript
         timeline.py             Padding / merging / keep-range computation
         ffmpeg.py               All ffmpeg/ffprobe shell invocations, keyframe probing

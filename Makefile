@@ -1,7 +1,10 @@
-.PHONY: setup dev backend frontend test
+.PHONY: setup setup-mfa dev backend frontend test
 
 setup:
 	./scripts/setup.sh
+
+setup-mfa:
+	./scripts/setup_mfa.sh
 
 dev:
 	./scripts/start.sh

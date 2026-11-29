@@ -15,6 +15,7 @@ const TYPE_BADGE_STYLES: Record<string, string> = {
   filler: "bg-amber-100 text-amber-700",
   repeated_word: "bg-purple-100 text-purple-700",
   false_start: "bg-orange-100 text-orange-700",
+  retake: "bg-rose-100 text-rose-700",
   long_pause: "bg-sky-100 text-sky-700",
   manual: "bg-zinc-200 text-zinc-700",
 };
